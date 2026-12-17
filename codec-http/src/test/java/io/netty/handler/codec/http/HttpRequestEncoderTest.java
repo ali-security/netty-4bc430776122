@@ -19,6 +19,7 @@ import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.handler.codec.DecoderResult;
+import io.netty.util.AsciiString;
 import io.netty.util.CharsetUtil;
 import io.netty.util.IllegalReferenceCountException;
 import org.junit.jupiter.api.Test;
@@ -39,8 +40,6 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-/**
- */
 public class HttpRequestEncoderTest {
 
     @SuppressWarnings("deprecation")
@@ -354,6 +353,83 @@ public class HttpRequestEncoderTest {
         assertTrue(channel.writeOutbound(new DefaultHttpContent(Unpooled.copiedBuffer("test", CharsetUtil.US_ASCII))));
         assertTrue(channel.writeOutbound(LastHttpContent.EMPTY_LAST_CONTENT));
         assertTrue(channel.finishAndReleaseAll());
+    }
+
+    @Test
+    public void testRequestSmugglingViaUriIsRejected() {
+        // A URI carrying CRLF sequences would otherwise be written verbatim into the request line by the encoder,
+        // smuggling a second request onto the connection.
+        final String smugglingUri = "/s1 HTTP/1.1\r\nHost: localhost\r\n\r\n" +
+                "POST /s2 HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\nGET /s3";
+        assertThrows(IllegalArgumentException.class, new Executable() {
+            @Override
+            public void execute() throws Throwable {
+                new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET, smugglingUri);
+            }
+        });
+        assertThrows(IllegalArgumentException.class, new Executable() {
+            @Override
+            public void execute() throws Throwable {
+                new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET, smugglingUri);
+            }
+        });
+        final ByteBuf content = Unpooled.buffer(0);
+        try {
+            assertThrows(IllegalArgumentException.class, new Executable() {
+                @Override
+                public void execute() throws Throwable {
+                    new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET, smugglingUri, content);
+                }
+            });
+        } finally {
+            content.release();
+        }
+    }
+
+    @Test
+    public void testRequestSmugglingViaMethodIsRejected() {
+        // A custom HttpMethod subclass can bypass the HttpMethod name validation.
+        final HttpMethod smugglingMethod = new HttpMethod("GET") {
+            @Override
+            public AsciiString asciiName() {
+                return new AsciiString("GET /s1 HTTP/1.1\r\nHost: localhost\r\n\r\nPOST");
+            }
+        };
+        assertThrows(IllegalArgumentException.class, new Executable() {
+            @Override
+            public void execute() throws Throwable {
+                new DefaultHttpRequest(HttpVersion.HTTP_1_1, smugglingMethod, "/s2");
+            }
+        });
+        assertThrows(IllegalArgumentException.class, new Executable() {
+            @Override
+            public void execute() throws Throwable {
+                new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, smugglingMethod, "/s2");
+            }
+        });
+    }
+
+    @Test
+    public void testEncodedRequestWithValidUriIsSingleRequest() {
+        EmbeddedChannel client = new EmbeddedChannel(new HttpRequestEncoder());
+        EmbeddedChannel server = new EmbeddedChannel(new HttpRequestDecoder());
+        FullHttpRequest request = new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET,
+                "/JM`/path?q=JM`");
+        request.headers().set(HttpHeaderNames.HOST, "localhost");
+        request.headers().set(HttpHeaderNames.CONTENT_LENGTH, 0);
+        assertTrue(client.writeOutbound(request));
+        ByteBuf encoded;
+        while ((encoded = client.readOutbound()) != null) {
+            server.writeInbound(encoded);
+        }
+        HttpRequest decoded = server.readInbound();
+        assertTrue(decoded.decoderResult().isSuccess());
+        assertEquals("/JM`/path?q=JM`", decoded.uri());
+        LastHttpContent last = server.readInbound();
+        last.release();
+        assertNull(server.readInbound());
+        assertFalse(client.finish());
+        assertFalse(server.finish());
     }
 
     /**
